@@ -86,7 +86,7 @@ export default function CreateOrder() {
                 id: 1,
                 name: pendingQuoteData.productName || '',
                 material: pendingQuoteData.materialCode || pendingQuoteData.material || '',
-                size: pendingQuoteData.lengthMm ? `${pendingQuoteData.widthCm * 10} x ${pendingQuoteData.lengthMm}` : '',
+                size: pendingQuoteData.lengthMm ? `${pendingQuoteData.widthCm * 10} x ${pendingQuoteData.lengthMm}` : (pendingQuoteData.dimensions || ''),
                 quantity: pendingQuoteData.quantity || 1,
                 unitPrice: pendingQuoteData.unitPrice || 0,
                 specs: pendingQuoteData.inkColor ? `Mực: ${pendingQuoteData.inkColor}` : (pendingQuoteData.printColor ? `Cấu hình in: ${pendingQuoteData.printColor}` : ''),

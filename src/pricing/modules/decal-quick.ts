@@ -1,211 +1,261 @@
-/**
- * Decal In Nhanh - Excel compatible pricing module
- * Source sheet: "Decal in nhanh" in file "4. Bảng giá Thẻ bài +tem nhãn 18-7-25.xlsx"
- * Goal: match Excel logic, not Giấy In Nhanh logic.
- */
-
-import type { Material, PricingContext, QuoteAlternative, QuoteResult } from '../types';
+import {
+  DECAL_SHEET_DIMS,
+  DECAL_TYPES,
+  type DecalTypeId,
+} from '../bigprint/bigprintData';
+import {
+  applyVatAndMargin,
+  calcCuttingCost,
+  calcDecalDiecutCost,
+  calcDigitalPrintCost,
+  calcLaminationCost,
+  calcVariableDataCost,
+  computeBigprintLayout,
+  getDecalStockCost,
+  getSheetToA4Factor,
+  type LaminationMode,
+  type MarginConfig,
+  type VariableDataType,
+} from '../bigprint/bigprintHelpers';
+import type { PricingContext, QuoteAlternative, QuoteResult } from '../types';
 
 export type DecalQuickInput = {
-  quantity: number;          // Excel C2
-  lengthCm: number;          // Excel C3 - Dài
-  widthCm: number;           // Excel C4 - Rộng
-  materialCode: string;      // Excel C7, e.g. Decal
-  sideCount: 1 | 2;          // Excel C8
-  printTierLabel?: string;   // Excel C11, e.g. <100, 100-200
-  laminateFlag: 0 | 1;       // Excel C12: có cán = 1, không cán = 0
-  cutFlag: 0 | 1;            // Excel C13: có xén = 1, không xén = 0
-  finishingType?: 'auto' | 'square_cut' | 'diecut';
+  quantity: number;
+  widthCm: number;
+  lengthCm: number; // heightCm
+  materialCode: string; // DecalTypeId or legacy 'Decal'
+  sideCount?: 1 | 2;
+  sheetSize?: string; // 'auto' or specific sheet key
+  laminationMode?: LaminationMode;
+  finishingType?: 'auto' | 'diecut_curved' | 'diecut_straight' | 'cut' | 'none' | 'square_cut' | 'diecut';
+  handLineScore?: boolean;
+  variableDataType?: VariableDataType;
+  variableDataOwnCut?: boolean;
+  marginConfig?: MarginConfig;
+  // Legacy flags kept optional
+  laminateFlag?: 0 | 1;
+  cutFlag?: 0 | 1;
 };
 
-export type PrintTier = {
-  label: string;
-  min?: number;
-  max?: number;
-  value: number;
-};
-
-const DEFAULT_PRINT_TIERS: PrintTier[] = [
-  { label: '<100', min: 0, max: 99.999999, value: 2200 },
-  { label: '100-200', min: 100, max: 199.999999, value: 1700 },
-  { label: '200-300', min: 200, max: 299.999999, value: 1300 },
-  { label: '300-400', min: 300, max: 399.999999, value: 1200 },
-  { label: '400-500', min: 400, max: 499.999999, value: 1100 },
-  { label: '500-1000', min: 500, max: 1000, value: 1000 },
-];
-
-function assertPositive(name: string, value: number) {
-  if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} must be > 0`);
-}
-
-function roundDown(value: number, digits = 0): number {
-  const factor = Math.pow(10, digits);
-  return Math.floor(value * factor) / factor;
-}
-
-function roundup(value: number): number {
-  return Math.ceil(value);
-}
-
-function lookupMaterial(ctx: PricingContext, materialCode: string): Material {
-  const material = ctx.materials.find(m => m.id === materialCode || m.name === materialCode);
-  if (!material) throw new Error(`Material not found: ${materialCode}`);
-  return material;
-}
-
-function findTierByLabelOrAuto(ctx: PricingContext, printPages: number, label?: string): PrintTier {
-  const tiers = (ctx.quantityTiers?.length ? ctx.quantityTiers : DEFAULT_PRINT_TIERS) as any;
-  if (label) {
-    const byLabel = tiers.find(t => t.label === label);
-    if (!byLabel) throw new Error(`Print tier label not found: ${label}`);
-    return byLabel;
-  }
-  const auto = tiers.find(t =>
-    (t.min === undefined || printPages >= t.min) &&
-    (t.max === undefined || printPages <= t.max)
+function resolveDecalMeta(code: string) {
+  const normalized = code === 'Decal' || code === 'DECAL' ? 'decal_giay_LH' : code;
+  const found = DECAL_TYPES.find(
+    d => d.id === normalized || d.name.toLowerCase() === normalized.toLowerCase()
   );
-  if (!auto) return tiers[tiers.length - 1];
-  return auto;
+  if (!found) {
+    return DECAL_TYPES[0];
+  }
+  return found;
 }
 
-/** Excel C5: Cái/tờ - Bế */
-function calcItemsPerSheetDiecut(lengthCm: number, widthCm: number): number {
-  const option1 = roundDown(26 / (lengthCm + 0.15)) * roundDown(39 / (widthCm + 0.15));
-  const option2Compare = roundDown(39 / (lengthCm + 0.15)) * roundDown(26 / (widthCm + 0.15));
-  const option2Excel = roundDown(39 / lengthCm) * roundDown(26 / (widthCm + 0.15));
-  return (option1 > option2Compare ? option1 : option2Excel) / 1.1;
-}
+type DecalFinishingMode = 'diecut_curved' | 'diecut_straight' | 'cut' | 'none';
 
-/** Excel C6: Cái/tờ - Xén */
-function calcItemsPerSheetCut(lengthCm: number, widthCm: number): number {
-  const option1 = roundDown(31.4 / lengthCm) * roundDown(42 / widthCm);
-  const option2 = roundDown(42 / lengthCm) * roundDown(31.4 / widthCm);
-  return option1 > option2 ? option1 : option2;
-}
+const FINISHING_LABELS: Record<DecalFinishingMode, string> = {
+  diecut_curved: 'Bế đường cong / bo góc',
+  diecut_straight: 'Bế kẻ thẳng',
+  cut: 'Xén vuông',
+  none: 'Chỉ in (không cắt/bế)',
+};
 
-function makeAlternative(
-  key: 'square_cut' | 'diecut',
-  label: string,
-  totalCost: number,
-  quantity: number,
-  divisor: number,
-  breakdown: Record<string, number | string>,
-): QuoteAlternative {
-  const factoryUnitPrice = totalCost / quantity;
-  const sellingUnitPrice = totalCost / (quantity * divisor);
+function evaluateDecalOption(
+  input: DecalQuickInput,
+  decalMeta: ReturnType<typeof resolveDecalMeta>,
+  sheetKey: string,
+  finishMode: DecalFinishingMode,
+  marginConfig: MarginConfig
+): { alternative: QuoteAlternative; warnings: string[]; vatAmount: number; costTotalIncVat: number; costUnitIncVat: number; marginRate: number } | null {
+  const dims = DECAL_SHEET_DIMS[sheetKey];
+  if (!dims) return null;
+
+  const layout = computeBigprintLayout(dims.w, dims.h, input.widthCm, input.lengthCm);
+  if (!layout) return null;
+
+  const warnings: string[] = [];
+  const sideCount: 1 | 2 = input.sideCount ?? 1;
+  const sheets = Math.ceil(input.quantity / layout.itemsPerSheet);
+  const a4Factor = getSheetToA4Factor(dims.w, dims.h, true, sheetKey);
+  const totalA4Pages = sheets * a4Factor * sideCount;
+
+  // 1. Decal material cost
+  const stockInfo = getDecalStockCost(decalMeta.id as DecalTypeId, sheetKey, sheets, warnings);
+
+  // 2. Print cost
+  const printInfo = calcDigitalPrintCost(totalA4Pages, decalMeta.printGroup, warnings);
+
+  // 3. Lamination (tape gloss/matte by default, or thermal/special if selected)
+  const lamMode: LaminationMode =
+    input.laminationMode ?? (input.laminateFlag ? 'tape_gloss' : 'none');
+  const lamInfo = calcLaminationCost({
+    mode: lamMode,
+    sideCount,
+    sheets,
+    sheetW: dims.w,
+    sheetH: dims.h,
+    sheetKey,
+    isDecal: true,
+    warnings,
+  });
+
+  // 4. Finishing
+  let diecutInfo = { total: 0, unitPerSheet: 0, tableUsed: '' };
+  let cutInfo = { total: 0, tayCount: 0, sheetsPerTay: 200 };
+
+  if (finishMode === 'diecut_curved' || finishMode === 'diecut_straight') {
+    diecutInfo = calcDecalDiecutCost({
+      sheets,
+      itemsPerSheet: layout.itemsPerSheet,
+      sheetW: dims.w,
+      sheetH: dims.h,
+      sheetKey,
+      itemW: input.widthCm,
+      itemH: input.lengthCm,
+      shape: finishMode === 'diecut_straight' ? 'straight' : 'curved',
+      warnings,
+    });
+  } else if (finishMode === 'cut') {
+    const minItem = Math.min(input.widthCm, input.lengthCm);
+    const cutKey = minItem < 5 ? 'DC_kt_1_chieu_lt_5cm' : decalMeta.cutKey;
+    cutInfo = calcCuttingCost({
+      isDecal: true,
+      sheets,
+      materialCutKey: cutKey,
+      itemW: input.widthCm,
+      itemH: input.lengthCm,
+      sheetW: dims.w,
+      sheetH: dims.h,
+      handLineScore: input.handLineScore,
+      warnings,
+    });
+  }
+
+  // 5. Variable data
+  const varDataCost = calcVariableDataCost(
+    input.quantity,
+    input.variableDataType || 'none',
+    Boolean(input.variableDataOwnCut),
+    warnings
+  );
+
+  // Risk warning from PDF Tr.6 & Tr.7 for plastic/metallic/transparent/7-color decals
+  if (decalMeta.printGroup === 'decal_bac_trong_nhua') {
+    warnings.push(
+      'Lưu ý Bigprint (Tr.6-7): Decal nhựa/bạc/trong/gương/7 màu có nền bệt đậm có thể bị tróc mực/bung màng nhẹ tại đường bế KTS.'
+    );
+  }
+
+  const costExVat =
+    stockInfo.total +
+    printInfo.total +
+    lamInfo.total +
+    diecutInfo.total +
+    cutInfo.total +
+    varDataCost;
+
+  const financials = applyVatAndMargin(costExVat, input.quantity, marginConfig);
+
+  const methodLabel = `${FINISHING_LABELS[finishMode]} • Khổ ${sheetKey}`;
+  const breakdown: Record<string, number | string | boolean | null> = {
+    loai_decal: decalMeta.name,
+    nhom_gia_in: decalMeta.printGroup,
+    kho_to_in: `${sheetKey} cm`,
+    so_tem_tren_to: layout.itemsPerSheet,
+    huong_binh: layout.orientation === 'normal' ? 'Thẳng (0°)' : 'Xoay ngang (90°)',
+    so_to_in: sheets,
+    he_so_trang_A4: a4Factor,
+    tong_trang_A4: Number(totalA4Pages.toFixed(2)),
+    don_gia_phoi_decal: stockInfo.unitPrice,
+    phi_phoi_decal: stockInfo.total,
+    moc_gia_in: `${printInfo.tierLabel} (${printInfo.unitPrice.toLocaleString('vi-VN')}đ/tr.A4)`,
+    phi_in_nhanh: printInfo.total,
+    phi_can_mang: lamInfo.total,
+    chi_tiet_can_mang: lamInfo.note,
+    phi_be_decal: diecutInfo.total,
+    bang_be_ap_dung: diecutInfo.tableUsed || 'Không bế',
+    phi_xen: cutInfo.total,
+    so_tay_xen: cutInfo.tayCount,
+    phi_du_lieu_bien_doi: varDataCost,
+    gia_von_chua_vat: financials.costTotal,
+    vat_8_phan_tram: financials.vatAmount,
+    gia_von_co_vat: financials.costTotalIncVat,
+    gia_ban_du_kien: financials.sellTotal,
+  };
+
   return {
-    method: label, // We use label as method so it shows up beautifully in UI
-    costTotal: totalCost,
-    costUnit: factoryUnitPrice,
-    sellUnit: sellingUnitPrice,
-    sellTotal: sellingUnitPrice * quantity,
-    breakdown,
+    alternative: {
+      method: methodLabel,
+      costTotal: financials.costTotal,
+      costUnit: financials.costUnit,
+      sellUnit: financials.sellUnit,
+      sellTotal: financials.sellTotal,
+      breakdown,
+    },
+    warnings,
+    vatAmount: financials.vatAmount,
+    costTotalIncVat: financials.costTotalIncVat,
+    costUnitIncVat: financials.costUnitIncVat,
+    marginRate: financials.marginRate,
   };
 }
 
-export function calculateDecalQuick(input: DecalQuickInput, ctx: PricingContext): QuoteResult {
-  assertPositive('quantity', input.quantity);
-  assertPositive('lengthCm', input.lengthCm);
-  assertPositive('widthCm', input.widthCm);
-
-  const material = lookupMaterial(ctx, input.materialCode);
-  const sideCount = input.sideCount ?? 1;
-
-  const itemsPerSheetDiecut = calcItemsPerSheetDiecut(input.lengthCm, input.widthCm); // C5
-  const itemsPerSheetCut = calcItemsPerSheetCut(input.lengthCm, input.widthCm);       // C6
-  if (itemsPerSheetDiecut <= 0 || itemsPerSheetCut <= 0) throw new Error('Kích thước decal quá lớn so với khổ in nhanh');
-
-  const printPagesDiecut = input.quantity * 2 * sideCount / itemsPerSheetDiecut; // C9
-  const printPagesCut = input.quantity * 2 * sideCount / itemsPerSheetCut;       // C10
-
-  const printTier = findTierByLabelOrAuto(ctx, printPagesCut, input.printTierLabel);
-  const printUnitPrice = printTier.value;
-  const materialUnitPrice = material.unitPriceM2 ?? 0;
-
-  const paperCostCut = (10 + roundup(input.quantity / itemsPerSheetCut)) * (materialUnitPrice * 32.5 * 43) * 1.1;
-  const paperCostDiecut = paperCostCut * printPagesDiecut / printPagesCut;
-
-  const printCostCut = printUnitPrice * printPagesCut;
-  const printCostDiecut = printCostCut * printPagesDiecut / printPagesCut;
-
-  const laminateCostCut = 500 * printPagesCut * input.laminateFlag;
-  const laminateCostDiecut = 500 * printPagesDiecut * input.laminateFlag;
-
-  const cutCost = Math.max(input.quantity * 20, 50_000) * input.cutFlag;
-  const diecutCost = itemsPerSheetDiecut >= 200 ? (printPagesDiecut / 2) * 8000 : (printPagesDiecut / 2) * 2000;
-
-  const cutTotal = paperCostCut + printCostCut + laminateCostCut + cutCost;
-  const diecutTotal = paperCostDiecut + printCostDiecut + laminateCostDiecut + diecutCost;
-
-  const cutDivisor = (cutTotal / (input.quantity * 0.6)) > 1_000_000 ? 0.65 : 0.6;
-  const diecutDivisor = (diecutTotal / (input.quantity * 0.6)) > 1_000_000 ? 0.6 : 0.55;
-
-  const baseBreakdown = {
-    ma_vat_tu: material.id,
-    don_gia_vat_tu: materialUnitPrice,
-    so_luong: input.quantity,
-    chieu_dai_cm: input.lengthCm,
-    chieu_rong_cm: input.widthCm,
-    so_mat_in: sideCount,
-    cai_tren_to_be: itemsPerSheetDiecut,
-    cai_tren_to_xen: itemsPerSheetCut,
-    so_trang_in_be: printPagesDiecut,
-    so_trang_in_xen: printPagesCut,
-    moc_so_luong_in: printTier.label,
-  };
-
-  const altCut = makeAlternative(
-    'square_cut',
-    'Xén',
-    cutTotal,
-    input.quantity,
-    cutDivisor,
-    {
-      ...baseBreakdown,
-      phi_giay: paperCostCut,
-      phi_in: printCostCut,
-      phi_can_mang: laminateCostCut,
-      phi_xen: cutCost,
-      he_so_chia: cutDivisor,
-    }
-  );
-
-  const altDiecut = makeAlternative(
-    'diecut',
-    'Bế',
-    diecutTotal,
-    input.quantity,
-    diecutDivisor,
-    {
-      ...baseBreakdown,
-      phi_giay: paperCostDiecut,
-      phi_in: printCostDiecut,
-      phi_can_mang: laminateCostDiecut,
-      phi_be_khuon: diecutCost,
-      he_so_chia: diecutDivisor,
-    }
-  );
-
-  const alternatives = [altCut, altDiecut];
-
-  let selectedAlt = altCut;
-  if (input.finishingType === 'square_cut') {
-    selectedAlt = altCut;
-  } else if (input.finishingType === 'diecut') {
-    selectedAlt = altDiecut;
-  } else {
-    // auto: choose cheapest
-    selectedAlt = altCut.sellingUnitPrice <= altDiecut.sellingUnitPrice ? altCut : altDiecut;
+export function calculateDecalQuick(input: DecalQuickInput, _ctx?: PricingContext): QuoteResult {
+  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
+    throw new Error('Số lượng phải lớn hơn 0');
   }
+  if (!Number.isFinite(input.widthCm) || input.widthCm <= 0 || !Number.isFinite(input.lengthCm) || input.lengthCm <= 0) {
+    throw new Error('Kích thước tem phải lớn hơn 0');
+  }
+
+  const decalMeta = resolveDecalMeta(input.materialCode);
+  const marginConfig: MarginConfig = input.marginConfig || { mode: 'margin_35' };
+
+  const candidateSheets =
+    input.sheetSize && input.sheetSize !== 'auto'
+      ? [input.sheetSize]
+      : decalMeta.availableSheets;
+
+  let finishingModes: DecalFinishingMode[];
+  if (input.finishingType === 'diecut_curved' || input.finishingType === 'diecut') {
+    finishingModes = ['diecut_curved'];
+  } else if (input.finishingType === 'diecut_straight') {
+    finishingModes = ['diecut_straight'];
+  } else if (input.finishingType === 'cut' || input.finishingType === 'square_cut') {
+    finishingModes = ['cut'];
+  } else if (input.finishingType === 'none') {
+    finishingModes = ['none'];
+  } else {
+    finishingModes = ['diecut_curved', 'cut'];
+  }
+
+  const evaluated: NonNullable<ReturnType<typeof evaluateDecalOption>>[] = [];
+  for (const sKey of candidateSheets) {
+    for (const fMode of finishingModes) {
+      const res = evaluateDecalOption(input, decalMeta, sKey, fMode, marginConfig);
+      if (res) evaluated.push(res);
+    }
+  }
+
+  if (evaluated.length === 0) {
+    throw new Error(
+      `Kích thước tem ${input.widthCm}×${input.lengthCm} cm không xếp vừa khổ decal (${candidateSheets.join(', ')})`
+    );
+  }
+
+  evaluated.sort((a, b) => a.alternative.costTotal - b.alternative.costTotal);
+  const best = evaluated[0];
 
   return {
     productType: 'decal_quick',
-    selectedMethod: selectedAlt.method,
-    costTotal: selectedAlt.costTotal,
-    costUnit: selectedAlt.costUnit,
-    sellTotal: selectedAlt.sellTotal,
-    sellUnit: selectedAlt.sellUnit,
-    alternatives,
-    breakdown: selectedAlt.breakdown,
+    selectedMethod: best.alternative.method,
+    costTotal: best.alternative.costTotal,
+    costUnit: best.alternative.costUnit,
+    vatAmount: best.vatAmount,
+    costTotalIncVat: best.costTotalIncVat,
+    costUnitIncVat: best.costUnitIncVat,
+    sellTotal: best.alternative.sellTotal,
+    sellUnit: best.alternative.sellUnit,
+    marginRate: best.marginRate,
+    warnings: best.warnings,
+    alternatives: evaluated.map(e => e.alternative),
+    breakdown: best.alternative.breakdown,
   };
 }

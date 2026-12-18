@@ -1,5 +1,7 @@
 import type { CustomerQuoteResult, PricingContext, ProductType, QuoteResult } from './types';
 import { calculateQuickPaper, type QuickPaperInput } from './modules/quick-paper';
+import { calculateQuickCatalog, type QuickCatalogInput } from './modules/quick-catalog';
+import { calculateQuickEnvelope, type QuickEnvelopeInput } from './modules/quick-envelope';
 import { calculateOffset, type OffsetInput } from './modules/offset';
 import { calculateOffsetCard, type OffsetCardInput } from './modules/offset-card';
 import { calculateDecalQuick, type DecalQuickInput } from './modules/decal-quick';
@@ -16,6 +18,8 @@ import {
 
 export type CalculateQuoteInput =
   | ({ productType: 'quick_paper' } & QuickPaperInput)
+  | ({ productType: 'quick_catalog' } & QuickCatalogInput)
+  | ({ productType: 'quick_envelope' } & QuickEnvelopeInput)
   | ({ productType: 'decal_quick' } & DecalQuickInput)
   | ({ productType: 'offset' } & OffsetInput)
   | ({ productType: 'offset_card' } & OffsetCardInput)
@@ -32,6 +36,8 @@ export function calculateQuote(input: CalculateQuoteInput, ctx: PricingContext):
   let result: any;
   switch (input.productType) {
     case 'quick_paper': result = calculateQuickPaper(input, ctx); break;
+    case 'quick_catalog': result = calculateQuickCatalog(input, ctx); break;
+    case 'quick_envelope': result = calculateQuickEnvelope(input, ctx); break;
     case 'decal_quick': result = calculateDecalQuick(input, ctx); break;
     case 'offset': result = calculateOffset(input, ctx); break;
     case 'offset_card': result = calculateOffsetCard(input, ctx); break;

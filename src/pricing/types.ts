@@ -1,5 +1,7 @@
 export type ProductType =
   | 'quick_paper'
+  | 'quick_catalog'
+  | 'quick_envelope'
   | 'offset'
   | 'offset_card'
   | 'decal_quick'
@@ -56,9 +58,13 @@ export interface QuoteResult {
   selectedMethod: string;
   costTotal: number;
   costUnit: number;
+  vatAmount?: number;
+  costTotalIncVat?: number;
+  costUnitIncVat?: number;
   sellUnit: number;
   sellTotal: number;
   marginRate?: number;
+  warnings?: string[];
   breakdown: Record<string, number | string | boolean | null>;
   alternatives: QuoteAlternative[];
 }
